@@ -1,4 +1,4 @@
-# docs/JakCraftLogo.png
+<img src="docs/JakCraftLogo.png">
 
 > **To play**, download the JakCraft ZIP attached to a GitHub release. GitHub’s automatic source archives are for developers. See [Build from source](#build-from-source) to compile the mod locally.
 
