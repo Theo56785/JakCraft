@@ -1,0 +1,1125 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 537f1e20..894a22b7 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -5,4 +5,7 @@ set(CMAKE_CXX_STANDARD 20)
+ set(CMAKE_CXX_STANDARD_REQUIRED ON)
+ project(jak)
++if(WIN32 AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../passroughtjak/bridge.cpp")
++    add_compile_definitions(_USE_STD_VECTOR_ALGORITHMS=0)
++endif()
+ include(CTest)
+ 
+@@ -310,4 +313,14 @@ add_subdirectory(third-party/ffmpeg)
+ # build the game code in C++
+ add_subdirectory(game)
++if(WIN32 AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../passroughtjak/bridge.cpp")
++    target_sources(runtime PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../passroughtjak/bridge.cpp"
++            "${CMAKE_CURRENT_SOURCE_DIR}/../passroughtjak/actions.cpp")
++    target_include_directories(runtime PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../passroughtjak")
++    target_compile_definitions(runtime PRIVATE JAKCRAFT)
++    cmake_policy(PUSH)
++    cmake_policy(SET CMP0079 NEW)
++    target_link_libraries(runtime ws2_32 bcrypt crypt32)
++    cmake_policy(POP)
++endif()
+ 
+ # build the compiler
+diff --git a/game/graphics/opengl_renderer/OpenGLRenderer.cpp b/game/graphics/opengl_renderer/OpenGLRenderer.cpp
+index 37c92257..0113801a 100644
+--- a/game/graphics/opengl_renderer/OpenGLRenderer.cpp
++++ b/game/graphics/opengl_renderer/OpenGLRenderer.cpp
+@@ -1,3 +1,6 @@
+ #include "OpenGLRenderer.h"
++#ifdef JAKCRAFT
++#include "bridge.h"
++#endif
+ 
+ #include "common/goal_constants.h"
+@@ -1802,4 +1805,7 @@ void OpenGLRenderer::dispatch_buckets_jak3(DmaFollower dma,
+                                            ScopedProfilerNode& prof,
+                                            bool sync_after_buckets) {
++#ifdef JAKCRAFT
++  jakcraft::beginFrame();
++#endif
+   // The first thing the DMA chain should be a call to a common default-registers chain.
+   // this chain resets the state of the GS. After this is buckets
+@@ -1837,4 +1843,11 @@ void OpenGLRenderer::dispatch_buckets_jak3(DmaFollower dma,
+ 
+     if (bucket_id == (int)jak3::BucketId::TEX_HUD_HUD_ALPHA) {
++#ifdef JAKCRAFT
++      if (jakcraft::prepareDraw()) {
++        auto* fb = m_fbo_state.render_fbo;
++        if (fb && fb->width > 0 && fb->height > 0)
++          jakcraft::draw(fb->fbo_id, fb->width, fb->height, fb->multisample_count);
++      }
++#endif
+       auto p = prof.make_scoped_child("color-filter");
+       m_blit_displays->apply_color_filter(&m_render_state, p);
+diff --git a/game/graphics/opengl_renderer/VisDataHandler.cpp b/game/graphics/opengl_renderer/VisDataHandler.cpp
+index b7ae547f..ec921713 100644
+--- a/game/graphics/opengl_renderer/VisDataHandler.cpp
++++ b/game/graphics/opengl_renderer/VisDataHandler.cpp
+@@ -1,3 +1,6 @@
+ #include "VisDataHandler.h"
++#ifdef JAKCRAFT
++#include "bridge.h"
++#endif
+ 
+ #include "background/background_common.h"
+@@ -85,8 +88,17 @@ void VisDataHandler::render(DmaFollower& dma,
+       // we have some fallback data to use.
+       auto pc_port_data_dma = dma.read_and_advance();
++#ifdef JAKCRAFT
++      if (render_state->version == GameVersion::Jak3 &&
++          (!pc_port_data_dma.data || pc_port_data_dma.size_bytes != sizeof(TfragPcPortData)))
++        break;  // Skip malformed fallback without touching the previous camera.
++#endif
+       ASSERT(pc_port_data_dma.size_bytes == sizeof(TfragPcPortData));
+       memcpy(&m_pc_port_data[vp], pc_port_data_dma.data, sizeof(TfragPcPortData));
+       if (vp == 0) {
+         update_render_state_from_pc_settings(render_state, m_pc_port_data[vp]);
++#ifdef JAKCRAFT
++        if (render_state->version == GameVersion::Jak3 && jakcraft::canCapture())
++          jakcraft::capture(m_pc_port_data[vp].camera);
++#endif
+       }
+       if (render_state->version == GameVersion::JakX) {
+diff --git a/game/graphics/opengl_renderer/sprite/Sprite3_Distort.cpp b/game/graphics/opengl_renderer/sprite/Sprite3_Distort.cpp
+index 5b251e81..d74682bc 100644
+--- a/game/graphics/opengl_renderer/sprite/Sprite3_Distort.cpp
++++ b/game/graphics/opengl_renderer/sprite/Sprite3_Distort.cpp
+@@ -15,4 +15,14 @@ bool looks_like_distort_frame_data(const DmaFollower& dma) {
+ // jak x has 384 slots vs 256 in jak 2/3
+ constexpr int SPRITE_RENDERER_MAX_DISTORT_SPRITES = 384 * 12;
++
++// VU address 352 corresponds to entry[0]. Each slice advances two vectors
++// and the final slice also reads the closing pair. Check before subtracting.
++constexpr bool valid_distort_span(u32 address, u32 slices) {
++  return slices >= 3 && slices <= 11 && address >= 352 &&
++         address - 352 <= 128 - 2 * (slices + 1);
++}
++static_assert(!valid_distort_span(0, 3) && !valid_distort_span(351, 3));
++static_assert(valid_distort_span(352, 3) && valid_distort_span(456, 11));
++static_assert(!valid_distort_span(457, 11) && !valid_distort_span(0xffffffffu, 3));
+ }  // namespace
+ 
+@@ -181,4 +191,24 @@ void Sprite3::render_distorter(DmaFollower& dma,
+   }
+ 
++  // At startup GOAL may send the table before the first projection has
++  // initialized it. Consume DMA normally, but do not cache this aspect or
++  // build any geometry until all nine resolutions are safe to read.
++  m_distort_stats.total_tris = 0;
++  if (!m_distort_stats.total_sprites ||
++      m_distort_stats.total_sprites > SPRITE_RENDERER_MAX_DISTORT_SPRITES) {
++    return;
++  }
++  for (u32 res = 3; res <= 11; ++res) {
++    if (!valid_distort_span(m_sprite_distorter_sine_tables.ientry[res - 3].x(), res)) {
++      return;
++    }
++  }
++  for (int i = 0; i < m_distort_stats.total_sprites; ++i) {
++    const u32 res = m_sprite_distorter_frame_data[i].flag;
++    if (res < 3 || res > 11) {
++      return;
++    }
++  }
++
+   // Set up vertex data
+   {
+@@ -431,5 +461,4 @@ void Sprite3::distort_setup_instanced(ScopedProfilerNode& /*prof*/) {
+     for (int res = 3; res < 12; res++) {
+       int entry_index = m_sprite_distorter_sine_tables.ientry[res - 3].x() - 352;
+-      // ASSERT_MSG(entry_index >= 0, "weird sprite_distort startup crash happened again!");
+ 
+       for (int i = 0; i < res; i++) {
+diff --git a/game/graphics/pipelines/opengl.cpp b/game/graphics/pipelines/opengl.cpp
+index 2f2e5e5a..d9adf898 100644
+--- a/game/graphics/pipelines/opengl.cpp
++++ b/game/graphics/pipelines/opengl.cpp
+@@ -573,7 +573,48 @@ void render_game_frame(int game_width,
+ }
+ 
++#ifdef JAKCRAFT
++#include "actions.h"
++#endif
+ void GLDisplay::process_sdl_events() {
+   SDL_Event evt;
++#ifdef JAKCRAFT
++  static bool captured = false;
++  bool active = jakcraft::mouseActive() && SDL_GetKeyboardFocus() == m_window;
++  if (active && !SDL_GetWindowRelativeMouseMode(m_window))
++    captured = SDL_SetWindowRelativeMouseMode(m_window, true);
++  if (!active && captured) {
++    SDL_SetWindowRelativeMouseMode(m_window, false);
++    captured = false;
++  }
++#endif
+   while (SDL_PollEvent(&evt) != 0) {
++#ifdef JAKCRAFT
++    if (active && evt.type == SDL_EVENT_MOUSE_MOTION) {
++      jakcraft::motion(evt.motion.xrel, evt.motion.yrel);
++      continue;
++    }
++    if (active && (evt.type == SDL_EVENT_MOUSE_BUTTON_DOWN || evt.type == SDL_EVENT_MOUSE_BUTTON_UP) &&
++        (evt.button.button == SDL_BUTTON_LEFT || evt.button.button == SDL_BUTTON_RIGHT || evt.button.button == SDL_BUTTON_MIDDLE)) {
++      jakcraft::button(evt.button.button == SDL_BUTTON_LEFT ? 1 : evt.button.button == SDL_BUTTON_RIGHT ? 2 : 4, evt.button.down);
++      continue;
++    }
++    if (active && (evt.type == SDL_EVENT_KEY_DOWN || evt.type == SDL_EVENT_KEY_UP)) {
++      auto key = evt.key.key;
++      if (key == SDLK_E || key == SDLK_Q || key == SDLK_F || key == SDLK_ESCAPE ||
++          (key >= SDLK_1 && key <= SDLK_9)) {
++        if (!evt.key.repeat)
++          jakcraft::button(key == SDLK_E ? 'E' : key == SDLK_F ? 'F' : key == SDLK_Q ? 'Q' : int(key), evt.key.down);
++        continue;
++      }
++      if (key == SDLK_W || key == SDLK_A || key == SDLK_S || key == SDLK_D || key == SDLK_SPACE ||
++          key == SDLK_LSHIFT || key == SDLK_RSHIFT || key == SDLK_LCTRL || key == SDLK_RCTRL ||
++          key == SDLK_F5) {
++        if (evt.key.down) continue; // allow old Jak bindings to release
++      }
++    }
++    if (active && evt.type == SDL_EVENT_MOUSE_WHEEL)
++      jakcraft::scroll((evt.wheel.direction == SDL_MOUSEWHEEL_FLIPPED ? -1 : 1) *
++                      (evt.wheel.y > 0 ? 1 : evt.wheel.y < 0 ? -1 : 0));
++#endif
+     if (evt.type == SDL_EVENT_QUIT) {
+       m_should_quit = true;
+diff --git a/game/kernel/common/kmachine.cpp b/game/kernel/common/kmachine.cpp
+index c9088a8d..ad828944 100644
+--- a/game/kernel/common/kmachine.cpp
++++ b/game/kernel/common/kmachine.cpp
+@@ -1,3 +1,6 @@
+ #include "kmachine.h"
++#ifdef JAKCRAFT
++#include "actions.h"
++#endif
+ 
+ #include <random>
+@@ -1137,4 +1140,21 @@ void pc_treat_pad0_as_pad1(u32 symptr) {
+ }
+ 
++#ifdef JAKCRAFT
++// Startup probe must not translate GOAL addresses (even #f) into native pointers.
++static u64 pc_jakcraft_enabled() {
++  return jakcraft::tick(30, nullptr, nullptr);
++}
++static u64 pc_jakcraft_type(u32 pid, u32 name, u32 hp) {
++  jakcraft::describe(pid, Ptr<String>(name).c()->data(), Ptr<float>(hp).c());
++  return 0;
++}
++static u64 pc_jakcraft_actor(u32 pid, u32 kind, u32 point, u32 out) {
++  return jakcraft::actor(pid, kind, Ptr<float>(point).c(), Ptr<float>(out).c());
++}
++static u64 pc_jakcraft(u32 op, u32 a, u32 b) {
++  return jakcraft::tick(op, Ptr<float>(a).c(), Ptr<float>(b).c());
++}
++#endif
++
+ u32 pc_is_imgui_visible() {
+   return bool_to_symbol(Gfx::g_debug_settings.show_imgui);
+@@ -1266,4 +1286,12 @@ void init_common_pc_port_functions(
+   make_func_symbol_func("pc-treat-pad0-as-pad1", (void*)pc_treat_pad0_as_pad1);
+   make_func_symbol_func("pc-is-imgui-visible?", (void*)pc_is_imgui_visible);
++#ifdef JAKCRAFT
++  if (g_game_version == GameVersion::Jak3) {
++    make_func_symbol_func("pc-jakcraft-enabled", (void*)pc_jakcraft_enabled);
++    make_func_symbol_func("pc-jakcraft-type", (void*)pc_jakcraft_type);
++    make_func_symbol_func("pc-jakcraft-actor", (void*)pc_jakcraft_actor);
++    make_func_symbol_func("pc-jakcraft", (void*)pc_jakcraft);
++  }
++#endif
+ 
+   // file related functions
+diff --git a/goal_src/jak3/engine/ai/enemy.gc b/goal_src/jak3/engine/ai/enemy.gc
+index 08c78b06..336f07c8 100644
+--- a/goal_src/jak3/engine/ai/enemy.gc
++++ b/goal_src/jak3/engine/ai/enemy.gc
+@@ -1320,6 +1320,11 @@
+   )
+ 
++(defun jakcraft-focused? ((e enemy))
++  (and *jakcraft-hide* (jakcraft-safe?)
++       (let ((p (handle->process (-> e focus handle))))
++         (and p (!= (-> p status) 'dead) (= (-> (rtype-of p) symbol) 'jakcraft-mark)))))
+ (defmethod update-focus ((this enemy))
+   "Potentially update the focus, if there is something better to focus on."
++  (when (jakcraft-focused? this) (return (the-as process #f)))
+   (let ((gp-0 (-> this focus)))
+     (let ((a1-0 (the-as process-focusable (handle->process (-> gp-0 handle)))))
+@@ -1361,4 +1366,5 @@
+ (defmethod find-best-focus ((this enemy))
+   "Search for the best thing to focus on."
++  (when (jakcraft-focused? this) (return (the-as process #f)))
+   (let ((s4-0 (-> this focus collide-with))
+         (gp-0 (new 'stack-no-clear 'enemy-best-focus))
+@@ -1592,4 +1598,20 @@
+   )
+ 
++(defun jakcraft-ally? ((p process) (v vector))
++  (and p (nonzero? p) (!= (-> p status) 'dead)
++       (not (logtest? (-> p mask) (process-mask death sleep)))
++       (nonzero? (pc-jakcraft-actor (-> p pid) 64 v v))))
++
++(defun jakcraft-allied-attack? ((proc process) (argc int) (block event-message-block) (v vector))
++  ;; Contact damage and environmental hits need not provide an attacker.
++  ;; handle->process tests for #f, but a zero-filled ppointer is not #f.
++  (or (jakcraft-ally? proc v)
++      (and (>= argc 2) block (nonzero? block)
++           (let ((info (the-as attack-info (-> block param 1))))
++             (and info (nonzero? info) (logtest? (-> info mask) (attack-mask attacker))
++                  (let ((h (-> info attacker)))
++                    (and (-> h process) (nonzero? (-> h process))
++                         (jakcraft-ally? (handle->process h) v))))))))
++
+ (defmethod event-handler ((this enemy) (proc process) (argc int) (msg symbol) (block event-message-block))
+   "Commmon handler for events."
+@@ -1654,4 +1676,10 @@
+        )
+      )
++    ;; Filter friendly fire only between actors enrolled in the same live battle.
++    ((and *jakcraft-hide* (or (= msg 'attack) (= msg 'attack-no-avoid)) (jakcraft-safe?)
++          (let ((v (new-stack-vector0)))
++            (and (jakcraft-ally? this v)
++                 (jakcraft-allied-attack? proc argc block v))))
++     #f)
+     ((= msg 'attack-no-avoid)
+      (let ((s2-0 (-> block param 1)))
+@@ -3001,2 +3029,143 @@
+   (-> this enemy-info move-to-ground)
+   )
++
++;; One undrawn, externally positioned focus per live Minecraft threat.
++(deftype jakcraft-mark (process-focusable)
++  ((mc-id int32) (health float))
++  (:state-methods idle))
++
++(defmethod get-trans ((this jakcraft-mark) (mode int))
++  (-> this root trans))
++
++(defstate idle (jakcraft-mark)
++  :virtual #t
++  :code sleep-code)
++
++(defbehavior jakcraft-mark-init jakcraft-mark ((id int) (at vector))
++  (let* ((shape (new 'process 'collide-shape self (collide-list-enum usually-hit-by-player)))
++         (sphere (new 'process 'collide-shape-prim-sphere shape (the-as uint 0))))
++    (set! (-> self mc-id) id)
++    (set! (-> self root) shape)
++    (set! (-> shape total-prims) (the-as uint 1))
++    (set! (-> shape root-prim) sphere)
++    (set! (-> shape nav-radius) 512.0)
++    (set-vector! (-> sphere local-sphere) 0.0 0.0 0.0 512.0)
++    (set! (-> sphere prim-core collide-as) (collide-spec))
++    (set! (-> sphere prim-core collide-with) (collide-spec))
++    (vector-copy! (-> shape trans) at)
++    (quaternion-identity! (-> shape quat))
++    (vector-identity! (-> shape scale))
++    (update-transforms shape))
++  (logclear! (-> self mask) (process-mask enemy))
++  (go-virtual idle))
++
++(defun jakcraft-sync-marks! ()
++  (let ((v (new-stack-vector0)) (budget 2))
++    (dotimes (i 12)
++      (let* ((id (pc-jakcraft (+ 40 i) v v))
++             (hp (-> v w))
++             (p (the-as jakcraft-mark (handle->process (-> *jakcraft-marks* i)))))
++        (set! (-> v w) 1.0)
++        (when (and p (or (= (-> p status) 'dead) (not (type? p jakcraft-mark))))
++          (set! p (the-as jakcraft-mark #f)))
++        (when (and p (!= id (-> p mc-id)))
++          (set! (-> *jakcraft-marks* i) (process->handle #f))
++          (deactivate p)
++          (set! p (the-as jakcraft-mark #f)))
++        (when (and (> id 0) (not p) (> budget 0))
++          (-! budget 1)
++          (set! (-> *jakcraft-marks* i)
++            (ppointer->handle (process-spawn jakcraft-mark :init jakcraft-mark-init id v
++                                          :to *target* :name "jakcraft-mark")))
++          (set! p (the-as jakcraft-mark (handle->process (-> *jakcraft-marks* i)))))
++        (when (and p (nonzero? (-> p root)) (not (logtest? (-> p mask) (process-mask death sleep))))
++          (set! (-> p health) hp)
++          (vector-copy! (-> p root trans) v)
++          (update-transforms (-> p root))))))
++  (none))
++
++(define *jakcraft-candidates* (new 'global 'boxed-array handle 96))
++(defun jakcraft-actor! ((h handle))
++  (let ((a (the-as process-drawable (handle->process h))))
++    (when (and a (!= (-> a status) 'dead) (type? a process-drawable)
++               (!= a *target*) (!= a *sidekick*)
++               (not (logtest? (-> a mask) (process-mask death sleep no-kill movie projectile target sidekick)))
++               ;; An active traffic vehicle can use sleep-code but still runs :post.
++               (or (logtest? (-> a mask) (process-mask vehicle))
++                   (not (logtest? (-> a mask) (process-mask sleep-code))))
++               (-> a root) (nonzero? (-> a root)) (nonzero? (-> a root trans)))
++      (let* ((name (-> (rtype-of a) symbol))
++             (fighter (type? a enemy))
++             (e (the-as enemy a))
++             (kind (cond
++                     ((or (= name 'neo-sat) (= name 'prebot) (= name 'terraformer)
++                          (= name 'errol) (= name 'factory-boss) (= name 'dark-eco-satellite)) 0)
++                     ((logtest? (-> a mask) (process-mask vehicle))
++                      (if (= a (send-event *target* 'get-vehicle)) 0 1))
++                     ((or (= name 'crimson-guard) (= name 'waster-b) (= name 'wlander)
++                          (= name 'wlander-female) (= name 'wlander-male)
++                          (logtest? (-> a mask) (process-mask guard metalhead kg-robot))) 2)
++                     ((logtest? (-> a mask) (process-mask civilian)) 3)
++                     (fighter 2)
++                     (else 0))))
++        (when (> kind 0)
++          (let* ((v (new-stack-vector0)) (info (new-stack-vector0))
++                 (flags (pc-jakcraft-actor (-> a pid) kind (-> a root trans) v)))
++            (set! (-> info w) (if fighter (-> e hit-points) 20.0))
++            (pc-jakcraft-type (-> a pid) (symbol->string name) info)
++            (cond
++              ((logtest? flags 4) (deactivate a))
++              ((and fighter (nonzero? (pc-jakcraft-actor (-> a pid) 65 info info))
++                    (> (-> e hit-points) 0.0))
++               (if (>= (-> info w) (-> e hit-points))
++                   (send-event e 'instant-death)
++                   (-! (-> e hit-points) (-> info w))))
++              ((logtest? flags 136)
++               (vector-copy! (-> a root trans) v)
++               (set-vector! (-> a root transv) 0.0 0.0 0.0 0.0))
++              ((logtest? flags 16) (send-event a 'panic v))
++              ((and fighter (logtest? flags 32))
++               (let* ((slot (the int (-> v w)))
++                      (mark (the-as process-focusable (handle->process (-> *jakcraft-marks* slot)))))
++                 (when (and mark (!= (-> mark status) 'dead) (type? mark jakcraft-mark)
++                            (not (logtest? (-> mark mask) (process-mask death sleep)))
++                            (nonzero? (-> mark root)) (-> e enemy-info) (nonzero? (-> e enemy-info)))
++                   (set-focus! e mark (enemy-aware hostile))
++                   (logior! (-> e focus flags) (enemy-flag look-at-focus))
++                   (set! (-> v w) 1.0)
++                   (vector-! v v (-> a root trans))
++                   (set! (-> v y) 0.0)
++                   (when (> (vector-length v) 1.0)
++                     (vector-normalize! v 1.0)
++                     (quaternion-look-at! (-> a root quat) v *up-vector*))
++                   (set! (-> info w) (the float (-> e enemy-info attack-damage)))
++                   (when (nonzero? (pc-jakcraft-actor (-> a pid) 67 (-> a root trans) info))
++                     (set! (-> a root transv x) (* 24576.0 (-> v x)))
++                     (set! (-> a root transv z) (* 24576.0 (-> v z)))))))))))))
++  (none))
++
++(defun jakcraft-battle ()
++  (let ((scratch (new-stack-vector0)))
++    (when (nonzero? (pc-jakcraft 20 scratch scratch))
++      (jakcraft-sync-marks!)
++      ;; Bounded depth-first traversal. Collect before sending any events.
++      (let ((node *active-pool*) (climb #f) (steps 1024) (count 0))
++        (while (and node (> steps 0) (< count 96))
++          (-! steps 1)
++          (when (and (not climb) (not (logtest? (-> node mask) (process-mask process-tree)))
++                     (logtest? (-> node mask) (process-mask enemy guard metalhead kg-robot civilian vehicle)))
++            (set! (-> *jakcraft-candidates* count) (process->handle (the-as process node)))
++            (+! count 1))
++          (cond
++            ((and (not climb) (-> node child)) (set! node (-> node child 0)))
++            ((= node *active-pool*) (set! steps 0))
++            ((-> node brother) (set! node (-> node brother 0)) (set! climb #f))
++            ((-> node parent) (set! node (-> node parent 0)) (set! climb #t))
++            (else (set! steps 0))))
++        (dotimes (i count)
++          (when (and *jakcraft-hide* (jakcraft-safe?))
++            (jakcraft-actor! (-> *jakcraft-candidates* i)))
++          (set! (-> *jakcraft-candidates* i) (process->handle #f))))
++      (if (and *jakcraft-hide* (jakcraft-safe?)) (pc-jakcraft 21 scratch scratch) (jakcraft-suspend))))
++  (none))
++
+diff --git a/goal_src/jak3/engine/common-obs/guard-projectile.gc b/goal_src/jak3/engine/common-obs/guard-projectile.gc
+index af665b71..4c39b643 100644
+--- a/goal_src/jak3/engine/common-obs/guard-projectile.gc
++++ b/goal_src/jak3/engine/common-obs/guard-projectile.gc
+@@ -419,4 +419,19 @@
+ 
+ (defun guard-shot-move ((arg0 guard-shot))
++  ;; The shot has already been mirrored once by projectile-init-by-other.
++  ;; Follow the live aim point at the original speed, without firing again.
++  (when (and *jakcraft-hide* (jakcraft-safe?))
++    (let ((owner (handle->process (-> arg0 notify-handle)))
++          (v (new-stack-vector0)))
++      (when (and owner (!= (-> owner status) 'dead)
++                 (not (logtest? (-> owner mask) (process-mask death sleep)))
++                 (nonzero? (pc-jakcraft-actor (-> owner pid) 68 v v)))
++        (set! (-> arg0 timeout) (seconds 20))
++        (vector-copy! (-> arg0 target-pos) v)
++        (vector-! v v (-> arg0 root trans))
++        (let ((speed (vector-length (-> arg0 root transv))))
++          (when (< (vector-length v) (fmax 256.0 (* speed (seconds-per-frame))))
++            (go (method-of-object arg0 dissipate)))
++          (vector-normalize-copy! (-> arg0 root transv) v speed)))))
+   (projectile-move-fill-line-sphere arg0)
+   (let ((s5-0 (-> arg0 root)))
+diff --git a/goal_src/jak3/engine/common-obs/projectile.gc b/goal_src/jak3/engine/common-obs/projectile.gc
+index e7876e89..ed6ce939 100644
+--- a/goal_src/jak3/engine/common-obs/projectile.gc
++++ b/goal_src/jak3/engine/common-obs/projectile.gc
+@@ -498,6 +498,18 @@
+     (vector-identity! (-> s5-0 scale))
+     (vector-copy! (-> s5-0 transv) (-> arg0 vel))
+-    (vector-copy! (-> self pre-move-transv) (-> arg0 vel))
+-    (vector-normalize-copy! (-> self starting-dir) (-> arg0 vel) 1.0)
++    ;; Only real shots from currently enrolled defenders have a mirror.
++    (when (and *jakcraft-hide* (jakcraft-safe?))
++      (let ((owner (handle->process (if (= (-> self owner-handle) #f)
++                                       (-> arg0 notify-handle) (-> self owner-handle))))
++            (aim (new-stack-vector0)))
++        (when (and owner (!= (-> owner status) 'dead)
++                   (not (logtest? (-> owner mask) (process-mask death sleep))))
++          (vector-copy! aim (-> s5-0 transv))
++          (set! (-> aim w) (-> self damage))
++          (when (nonzero? (pc-jakcraft-actor (-> owner pid) 66 (-> s5-0 trans) aim))
++            (set! (-> aim w) (-> s5-0 transv w))
++            (vector-copy! (-> s5-0 transv) aim)))))
++    (vector-copy! (-> self pre-move-transv) (-> s5-0 transv))
++    (vector-normalize-copy! (-> self starting-dir) (-> s5-0 transv) 1.0)
+     (vector+float*! (-> self base-target-pos) (-> s5-0 trans) (-> self starting-dir) 2048000.0)
+     )
+diff --git a/goal_src/jak3/engine/draw/drawable.gc b/goal_src/jak3/engine/draw/drawable.gc
+index 1845e8a5..a4a6fc00 100644
+--- a/goal_src/jak3/engine/draw/drawable.gc
++++ b/goal_src/jak3/engine/draw/drawable.gc
+@@ -1156,4 +1156,20 @@
+   )
+ 
++(defun jakcraft-attached? ((a process-drawable))
++  (let ((node (the-as process-tree a)) (hide #f))
++    (let ((remaining 8))
++     (while (> remaining 0)
++      (-! remaining 1)
++      (cond
++        ((or (= node *target*) (= node *sidekick*)
++             (and *target*
++                  (or (and (-> *target* sidekick) (= node (-> *target* sidekick 0)))
++                      (and (-> *target* gun) (-> *target* gun gun) (= node (-> *target* gun gun 0)))
++                      (and (-> *target* board) (-> *target* board board) (= node (-> *target* board board 0))))))
++         (set! hide #t) (set! remaining 0))
++        ((or (not (-> node parent)) (logtest? (-> node mask) (process-mask process-tree projectile))) (set! remaining 0))
++        (else (set! node (-> node parent 0))))))
++    hide))
++
+ ;; WARN: Function dma-add-process-drawable has a return type of none, but the expression builder found a return statement.
+ (defun dma-add-process-drawable ((arg0 process-drawable) (arg1 draw-control) (arg2 symbol) (arg3 dma-buffer))
+@@ -1189,5 +1205,6 @@
+         )
+       (logclear! (-> arg1 status) (draw-control-status on-screen))
+-      (when (not (logtest? (-> arg1 status) (draw-control-status no-draw no-draw-temp uninited)))
++      (when (and (not (and *jakcraft-hide* (jakcraft-safe?) (jakcraft-attached? arg0)))
++                 (not (logtest? (-> arg1 status) (draw-control-status no-draw no-draw-temp uninited))))
+         ;; og:preserve-this
+         (let ((s3-0 (-> (scratchpad-object foreground-work) bounds))
+diff --git a/goal_src/jak3/engine/game/game-info.gc b/goal_src/jak3/engine/game/game-info.gc
+index 8d96b653..28ccbf79 100644
+--- a/goal_src/jak3/engine/game/game-info.gc
++++ b/goal_src/jak3/engine/game/game-info.gc
+@@ -1033,4 +1033,9 @@
+     (((pickup-type health))
+      (cond
++       ((and *jakcraft-steve* (jakcraft-safe?) (= this (-> *target* fact)))
++        (when (< amount 0.0)
++          (let ((v (new-stack-vector0)))
++            (set! (-> v w) (- amount))
++            (pc-jakcraft 32 v v))))
+        ((>= amount 0.0)
+         (when (< 0.0 amount)
+diff --git a/goal_src/jak3/engine/game/main.gc b/goal_src/jak3/engine/game/main.gc
+index 07d6ced3..c2d51e3d 100644
+--- a/goal_src/jak3/engine/game/main.gc
++++ b/goal_src/jak3/engine/game/main.gc
+@@ -1429,4 +1429,178 @@
+   )
+ 
++;; Main thread only. The native side exchanges vectors by value during each call.
++(define-extern pc-jakcraft-actor (function int int vector vector int))
++(defun jakcraft-safe? ()
++  ;; F7 is a scalar query. Never pass a GOAL pointer to check the switch.
++  ;; GOAL's #f and a null address are distinct values.
++  (if (and (nonzero? (pc-jakcraft-enabled))
++       *level* (nonzero? *level*) (= *master-mode* 'game)
++       (not (movie?)) (or *jakcraft-hide* (not (load-in-progress? *level*)))
++       (level-get-with-status *level* 'active)
++       (let ((title-lev (level-get *level* 'title)))
++         (not (and title-lev (or (= (-> title-lev status) 'active) (-> title-lev display?)))))
++       *target* (nonzero? *target*)
++       *camera* (nonzero? *camera*) *math-camera* (nonzero? *math-camera*)
++       (!= (-> *target* status) 'dead)
++       (not (logtest? (-> *target* mask) (process-mask death sleep movie)))
++       (not (focus-test? *target* grabbed dead))
++       (-> *target* root) (nonzero? (-> *target* root))
++       (-> *target* control) (nonzero? (-> *target* control))
++       *collide-cache* (nonzero? *collide-cache*))
++      #t #f))
++
++(defun jakcraft-world-ready? ()
++  (and *jakcraft-hide* (jakcraft-safe?) (zero? *jakcraft-stream-delay*)
++       (not (load-in-progress? *level*))))
++
++(define-extern jakcraft-battle (function none))
++
++(defun jakcraft-camera! ()
++  (set! *jakcraft-view* (nonzero? (pc-jakcraft 8 *jakcraft-look* (-> *math-camera* inv-camera-rot fvec))))
++  (when *jakcraft-view*
++    (vector-copy! *jakcraft-origin* *jakcraft-feet*)
++    (+! (-> *jakcraft-origin* y) *jakcraft-eye*)
++    ;; F5 orbits the eyes at four blocks. Reserve one of the four probes
++    ;; for the camera, so a nearby wall can shorten the boom.
++    (when (and (not *jakcraft-first*) (not (jakcraft-world-ready?)))
++      (vector+*! *jakcraft-origin* *jakcraft-origin* *jakcraft-look* -24576.0))
++    (when (and (not *jakcraft-first*) (jakcraft-world-ready?))
++      (let ((q (new 'stack-no-clear 'collide-query)))
++        (vector-copy! (-> q start-pos) *jakcraft-origin*)
++        (vector-float*! (-> q move-dist) *jakcraft-look* -24576.0)
++        (set! (-> q move-dist w) 1.0)
++        (set! (-> q radius) 768.0)
++        (set! (-> q collide-with) (collide-spec backgnd obstacle))
++        (set! (-> q ignore-process0) *target*)
++        (set! (-> q ignore-process1) #f)
++        (set! (-> q ignore-pat) (new 'static 'pat-surface :nojak #x1 :probe #x1))
++        (set! (-> q action-mask) (collide-action solid))
++        (let ((u (fill-and-probe-using-line-sphere *collide-cache* q)))
++          (vector+*! *jakcraft-origin* *jakcraft-origin* *jakcraft-look*
++            (* -24576.0 (if (and (>= u 0.0) (<= u 1.0)) u 1.0)))))))
++  (none))
++
++(defun jakcraft-tick ()
++  (set! *jakcraft-view* #f)
++  (when (> *jakcraft-stream-delay* 0) (-! *jakcraft-stream-delay* 1))
++  (cond
++    ((> *jakcraft-delay* 0) (-! *jakcraft-delay* 1))
++    (else
++    (set! *jakcraft-first* #f)
++    (let ((v (new-stack-vector0))
++          (feet (-> *target* control trans)))
++      (if (zero? (pc-jakcraft 0 feet v)) (jakcraft-suspend))
++      (when (nonzero? (pc-jakcraft 26 v v))
++        (set! *jakcraft-hide* #t)
++        (set! *jakcraft-first* (nonzero? (pc-jakcraft 24 v feet)))
++        (set! *jakcraft-steve* (nonzero? (pc-jakcraft 33 v feet)))
++        (when (jakcraft-world-ready?)
++          (set-vector! v 0.0 (-> *target* water height) 0.0
++            (if (logtest? (-> *target* water flags) (water-flag swimming wading)) 1.0 0.0))
++          (pc-jakcraft 31 v feet))
++        (set! *jakcraft-eye* 9953.28)
++        ;; Minecraft has already integrated velocity, gravity and collision.
++        (when (nonzero? (pc-jakcraft 28 v feet))
++          (set! *jakcraft-eye* (-> v w))
++          (set! (-> v w) 1.0)
++          (vector-copy! feet v)
++          (set-vector! (-> *target* control transv) 0.0 0.0 0.0 0.0))
++        (let ((q (new 'stack-no-clear 'collide-query)))
++          (dotimes (i (if (jakcraft-world-ready?) (if *jakcraft-first* 6 5) 0))
++            (let ((mode (pc-jakcraft 1 v feet)))
++              (when (and (nonzero? mode) *jakcraft-hide* (jakcraft-safe?))
++              (vector-copy! (-> q start-pos) v)
++              (set-vector! (-> q move-dist) 0.0 -196608.0 0.0 1.0)
++              (set! (-> q radius) 40.96)
++              (set! (-> q collide-with) (collide-spec backgnd obstacle))
++              (set! (-> q ignore-process0) *target*)
++              (set! (-> q ignore-process1) #f)
++              (set! (-> q ignore-pat) (new 'static 'pat-surface :nojak #x1 :probe #x1))
++              (set! (-> q action-mask) (collide-action solid))
++              (let ((u (fill-and-probe-using-line-sphere *collide-cache* q)))
++                (when (and (>= u 0.0) (<= u 1.0) (> (-> q best-other-tri normal y) 0.4))
++                  (set! (-> v y) (- (-> v y) (* 196608.0 u) (* 40.96 (-> q best-other-tri normal y))))
++                  (if (= mode 2)
++                      (when (and (< u 0.15) (not (send-event *target* 'get-vehicle)))
++                        (+! (-> v y) 128.0)
++                        (vector-copy! feet v)
++                        (set-vector! (-> *target* control transv) 0.0 0.0 0.0 0.0))
++                      (pc-jakcraft 2 v feet)))
++                  )
++                )
++              )
++            )
++          )
++        (let ((blast (if (jakcraft-world-ready?) (pc-jakcraft 3 v feet) 0)))
++         (when (nonzero? blast)
++          (let ((params (new 'stack-no-clear 'explosion-init-params))
++                (radius (-> v w)))
++            (set! (-> v w) 1.0)
++            (when (= blast 2)
++              (vector-copy! (-> *launch-matrix* trans) v)
++              (if (logtest? (-> group-burn-death flags) (sp-group-flag sp13))
++                  (part-tracker-spawn part-tracker-subsampler :to *entity-pool* :group group-burn-death)
++                  (part-tracker-spawn part-tracker :to *entity-pool* :group group-burn-death)))
++            (vector-copy! (-> params spawn-point) v)
++            (quaternion-identity! (-> params spawn-quat))
++            (set! (-> params radius) radius)
++            (set! (-> params scale) (fmin 2.0 (/ radius 12288.0)))
++            (set! (-> params group) group-gun-dark-shot-hit)
++            (set! (-> params collide-with)
++                  (collide-spec jak jak-vulnerable bot crate civilian enemy vehicle-sphere hit-by-others-list player-list))
++            (set! (-> params damage) (fmax 1.0 (/ radius 8192.0)))
++            (set! (-> params damage-scale) 0.5)
++            (set! (-> params vehicle-damage-factor) 1.0)
++            (set! (-> params vehicle-impulse-factor) 1.0)
++            (set! (-> params ignore-proc) (process->handle #f))
++            (explosion-spawn params *target*)
++            (let ((dist (vector-vector-distance feet v)))
++              (when (< dist (* 4.0 radius))
++                (activate! *camera-smush-control* (* 900.0 (- 1.0 (/ dist (* 4.0 radius)))) 45 350 1.0 0.9 (-> *display* camera-clock))
++                )
++              (when (< dist radius)
++                (let ((push (vector-! (new-stack-vector0) feet v)))
++                  (set! (-> push y) (fmax 2048.0 (-> push y)))
++                  (vector-normalize! push (* 36864.0 (- 1.0 (/ dist radius))))
++                  (vector+! (-> *target* control transv) (-> *target* control transv) push)
++                  )
++                )
++              )
++            )
++          )
++        )
++        (vector-copy! *jakcraft-feet* feet)
++        (when (and *jakcraft-hide* (jakcraft-safe?)) (jakcraft-camera!) (when (jakcraft-world-ready?) (jakcraft-battle)))
++        )
++      )
++    ))
++  (none)
++  )
++
++;; Only invoked with a live player and an accepted mouse pose. Use Jak's
++;; locked camera for one update, leaving the normal update-camera untouched.
++(defun jakcraft-update-camera! ()
++  (let ((saved-rot (new 'stack-no-clear 'matrix))
++        (mode *external-cam-mode*)
++        (other *camera-look-through-other*)
++        (fov (-> *math-camera* fov))
++        (smooth (-> *math-camera* smooth-t)))
++    (matrix-copy! saved-rot *save-camera-inv-rot*)
++    (set! *external-cam-mode* 'locked)
++    (set! *camera-look-through-other* 0)
++    (set! (-> *math-camera* smooth-t) 0.0)
++    (set! (-> *math-camera* fov)
++      (* 2.0 (atan (if (and (-> *pc-settings* use-vis?) (!= (-> *setting-control* user-current aspect-ratio) 'aspect4x3))
++                       1.2448134 0.9336101) 1.0)))
++    (vector-copy! (-> *math-camera* trans) *jakcraft-origin*)
++    (forward-down->inv-matrix *save-camera-inv-rot* *jakcraft-look* (new 'static 'vector :y -1.0))
++    (update-camera)
++    (matrix-copy! *save-camera-inv-rot* saved-rot)
++    (set! *external-cam-mode* mode)
++    (set! *camera-look-through-other* other)
++    (set! (-> *math-camera* fov) fov)
++    (set! (-> *math-camera* smooth-t) smooth))
++  (none))
++
+ (defun display-loop-main ((arg0 display))
+   "Main function to run entire game engine."
+@@ -1483,5 +1657,10 @@
+     ;; to render)
+     (with-profiler 'camera *profile-camera-color*
+-      (update-camera)
++      (cond
++        ((jakcraft-safe?) (jakcraft-tick))
++        ((or *jakcraft-hide* (< *jakcraft-delay* 30)) (jakcraft-suspend)))
++      (if (and *jakcraft-hide* *jakcraft-view* (jakcraft-safe?))
++          (jakcraft-update-camera!)
++          (update-camera))
+       (execute-cam-post-hook-engine)
+       )
+diff --git a/goal_src/jak3/engine/gfx/background/background.gc b/goal_src/jak3/engine/gfx/background/background.gc
+index 6a45776c..f27de201 100644
+--- a/goal_src/jak3/engine/gfx/background/background.gc
++++ b/goal_src/jak3/engine/gfx/background/background.gc
+@@ -6,4 +6,49 @@
+ ;; dgos: GAME
+ 
++(define-extern pc-jakcraft (function int vector vector int))
++(define-extern pc-jakcraft-enabled (function int))
++(define-extern jakcraft-safe? (function symbol))
++(define *jakcraft-hide* #f)
++(define *jakcraft-first* #f)
++(define *jakcraft-view* #f)
++(define *jakcraft-origin* (new 'static 'vector :w 1.0))
++(define *jakcraft-look* (new 'static 'vector :z 1.0))
++(define *jakcraft-feet* (new 'static 'vector :w 1.0))
++(define *jakcraft-eye* 9953.28)
++(define *jakcraft-delay* 30)
++(define-extern pc-jakcraft-actor (function int int vector vector int))
++(define-extern pc-jakcraft-type (function int string vector int))
++(define *jakcraft-marks* (new 'global 'boxed-array handle 12))
++(dotimes (i 12) (set! (-> *jakcraft-marks* i) (process->handle #f)))
++(define *jakcraft-steve* #f)
++(define *jakcraft-stream-delay* 0)
++(defun jakcraft-release ()
++  (dotimes (i 12)
++    (let ((p (handle->process (-> *jakcraft-marks* i))))
++      (set! (-> *jakcraft-marks* i) (process->handle #f))
++      (when (and p (!= (-> p status) 'dead) (= (-> (rtype-of p) symbol) 'jakcraft-mark))
++        (deactivate p))))
++  (none))
++
++(defun jakcraft-stream! ()
++  ;; A neighbour streaming in must not revoke ownership of the local player.
++  (when *jakcraft-hide*
++    (jakcraft-release)
++    (pc-jakcraft 22 *jakcraft-feet* *jakcraft-feet*)
++    (set! *jakcraft-stream-delay* 30))
++  (none))
++
++(defun jakcraft-suspend ()
++  (jakcraft-release)
++  (set! *jakcraft-steve* #f)
++  (when *jakcraft-hide*
++    (pc-jakcraft 23 *jakcraft-feet* *jakcraft-feet*))
++  (set! *jakcraft-first* #f)
++  (set! *jakcraft-view* #f)
++  (set! *jakcraft-hide* #f)
++  (set! *jakcraft-stream-delay* 0)
++  (set! *jakcraft-delay* 30)
++  (none))
++
+ (defun add-pc-tfrag3-data ((dma-buf dma-buffer) (lev level) (imm int))
+   "Add PC-port specific tfrag data"
+@@ -273,5 +318,10 @@
+     (set! (-> data-ptr 2) (-> *math-camera* plane 2 quad))
+     (set! (-> data-ptr 3) (-> *math-camera* plane 3 quad))
+-    ;; (set! (-> data-ptr 4) (-> lev mood-context itimes 0 quad))
++    ;; JakCraft: unused fallback itimes, not the level lighting packet.
++    (set! (-> (the-as (pointer uint32) data-ptr) 20) 0)
++    (when (and *jakcraft-hide* (jakcraft-safe?))
++      (set! (-> data-ptr 4) (-> *jakcraft-feet* quad))
++      (set! (-> (the-as (pointer uint32) data-ptr) 20) #x4a434654)
++      )
+     ;; (set! (-> data-ptr 5) (-> lev mood-context itimes 1 quad))
+     ;; (set! (-> data-ptr 6) (-> lev mood-context itimes 2 quad))
+diff --git a/goal_src/jak3/engine/level/level.gc b/goal_src/jak3/engine/level/level.gc
+index 9e9ebd4c..846a6a7e 100644
+--- a/goal_src/jak3/engine/level/level.gc
++++ b/goal_src/jak3/engine/level/level.gc
+@@ -698,4 +698,5 @@
+               (set! (-> this texture-mask v1-49 mask quad) (the-as uint128 0))
+               )
++            (when *jakcraft-hide* (jakcraft-stream!))
+             (set! (-> this status) 'active)
+             (do-nothing *level*)
+@@ -1658,4 +1659,5 @@
+     )
+   (set! loading-level (-> this heap))
++  (when *jakcraft-hide* (jakcraft-stream!))
+   (set! (-> *level* loading-level) this)
+   (set! (-> this level-type) #f)
+@@ -2122,5 +2124,6 @@
+          (set! loading-level (-> this heap))
+          (set! (-> *level* log-in-level-bsp) (-> this bsp))
+-         (set! (-> *level* loading-level) this)
++         (when *jakcraft-hide* (jakcraft-stream!))
++  (set! (-> *level* loading-level) this)
+          (set! *level-type-list* (the-as type (&-> this level-type)))
+          (cond
+@@ -2149,5 +2152,6 @@
+          )
+        (let ((s1-2 (-> this status)))
+-         (set! (-> this status) 'active)
++         (when *jakcraft-hide* (jakcraft-stream!))
++            (set! (-> this status) 'active)
+          (do-nothing *level*)
+          (update-task-masks 'level)
+@@ -2186,4 +2190,5 @@
+   (case (-> this status)
+     (('active 'alive)
++     (when *jakcraft-hide* (jakcraft-stream!))
+      (format 0 "----------- deactivate(kill) ~A (status ~A)~%" this (-> this status))
+      (if (and (!= (-> this bsp city-level-info) 0) *traffic-manager*)
+@@ -2253,4 +2258,5 @@
+ (defmethod unload! ((this level))
+   "Remove level from memory."
++  (when (!= (-> this status) 'inactive) (when *jakcraft-hide* (jakcraft-stream!)))
+   (deactivate this)
+   (when (!= (-> this status) 'inactive)
+diff --git a/goal_src/jak3/engine/target/gun/gun-blue-shot.gc b/goal_src/jak3/engine/target/gun/gun-blue-shot.gc
+index 5f988b36..b6a5ff71 100644
+--- a/goal_src/jak3/engine/target/gun/gun-blue-shot.gc
++++ b/goal_src/jak3/engine/target/gun/gun-blue-shot.gc
+@@ -2133,4 +2133,6 @@
+ ;; WARN: Return type mismatch object vs (pointer process).
+ (defbehavior target-gun-fire-blue target ((arg0 pickup-type))
++  (when (and *jakcraft-hide* (= self *target*) (jakcraft-safe?))
++    (pc-jakcraft 12 (-> self gun fire-point) (-> self gun laser-dir)))
+   (the-as (pointer process) (case arg0
+                               (((pickup-type gun-blue-1))
+diff --git a/goal_src/jak3/engine/target/gun/gun-dark-shot.gc b/goal_src/jak3/engine/target/gun/gun-dark-shot.gc
+index a2eedbf1..b41f556b 100644
+--- a/goal_src/jak3/engine/target/gun/gun-dark-shot.gc
++++ b/goal_src/jak3/engine/target/gun/gun-dark-shot.gc
+@@ -3553,4 +3553,6 @@
+ 
+ (defbehavior target-gun-fire-dark target ((arg0 pickup-type))
++  (when (and *jakcraft-hide* (= self *target*) (jakcraft-safe?))
++    (pc-jakcraft 13 (-> self gun fire-point) (-> self gun fire-dir-out)))
+   (case arg0
+     (((pickup-type gun-dark-1))
+diff --git a/goal_src/jak3/engine/target/gun/gun-red-shot.gc b/goal_src/jak3/engine/target/gun/gun-red-shot.gc
+index 04797996..2c4b0f6e 100644
+--- a/goal_src/jak3/engine/target/gun/gun-red-shot.gc
++++ b/goal_src/jak3/engine/target/gun/gun-red-shot.gc
+@@ -1888,4 +1888,6 @@
+ ;; WARN: Return type mismatch object vs (pointer process).
+ (defbehavior target-gun-fire-red target ((arg0 pickup-type))
++  (when (and *jakcraft-hide* (= self *target*) (jakcraft-safe?))
++    (pc-jakcraft 10 (-> self gun fire-point) (-> self gun fire-dir-out)))
+   (+! (-> *game-info* shots-fired 1) 1.0)
+   (the-as (pointer process) (case arg0
+diff --git a/goal_src/jak3/engine/target/gun/gun-yellow-shot.gc b/goal_src/jak3/engine/target/gun/gun-yellow-shot.gc
+index 243a146f..eb035cb1 100644
+--- a/goal_src/jak3/engine/target/gun/gun-yellow-shot.gc
++++ b/goal_src/jak3/engine/target/gun/gun-yellow-shot.gc
+@@ -1010,4 +1010,6 @@
+ ;; WARN: Return type mismatch object vs (pointer process).
+ (defbehavior target-gun-fire-yellow target ((arg0 pickup-type))
++  (when (and *jakcraft-hide* (= self *target*) (jakcraft-safe?))
++    (pc-jakcraft 11 (-> self gun fire-point) (-> self gun fire-dir-out)))
+   (the-as (pointer process) (case arg0
+                               (((pickup-type gun-yellow-1))
+diff --git a/goal_src/jak3/engine/target/target-handler.gc b/goal_src/jak3/engine/target/target-handler.gc
+index 72276e24..5b0c05fc 100644
+--- a/goal_src/jak3/engine/target/target-handler.gc
++++ b/goal_src/jak3/engine/target/target-handler.gc
+@@ -797,4 +797,5 @@
+            )
+          (update-task-masks 'level)
++         (when *jakcraft-hide* (jakcraft-stream!))
+          (format #t "GAMEPLAY: enter ~A~%" (-> arg3 param 0))
+          )
+diff --git a/goal_src/jak3/engine/target/target-util.gc b/goal_src/jak3/engine/target/target-util.gc
+index 64980c29..1c536ff9 100644
+--- a/goal_src/jak3/engine/target/target-util.gc
++++ b/goal_src/jak3/engine/target/target-util.gc
+@@ -456,4 +456,6 @@
+   )
+ 
++;; JakCraft shared frame state lives in background.gc.
++
+ (defbehavior target-danger-set! target ((arg0 symbol) (arg1 symbol))
+   (let* ((s4-0 (-> self control collision-spheres 6))
+@@ -476,4 +478,12 @@
+       )
+     (set! (-> self control danger-mode) arg0)
++    (when (and *jakcraft-hide* (= self *target*) (jakcraft-safe?))
++      (let ((feet (-> self control trans)))
++        (case arg0
++          (('spin 'spin-air) (pc-jakcraft 4 feet feet))
++          (('punch 'uppercut) (pc-jakcraft 5 feet (vector-y-quaternion! (new-stack-vector0) (-> self control quat-for-control))))
++          )
++        )
++      )
+     (logclear! (-> self focus-status) (focus-status dangerous))
+     (set! (-> s4-0 transform-index) -2)
+diff --git a/goal_src/jak3/engine/target/target.gc b/goal_src/jak3/engine/target/target.gc
+index 1a8959da..97bfd391 100644
+--- a/goal_src/jak3/engine/target/target.gc
++++ b/goal_src/jak3/engine/target/target.gc
+@@ -3415,4 +3415,5 @@
+     )
+   :enter (behavior ((arg0 symbol))
++    (when (and *jakcraft-hide* (= self *target*) (jakcraft-safe?)) (pc-jakcraft 6 (-> self control trans) (-> self control trans)))
+     (let ((f0-1 (vector-dot
+                   (-> self control dynam gravity-normal)
+diff --git a/goal_src/jak3/engine/ui/hud-classes.gc b/goal_src/jak3/engine/ui/hud-classes.gc
+index 37e34f07..9a973277 100644
+--- a/goal_src/jak3/engine/ui/hud-classes.gc
++++ b/goal_src/jak3/engine/ui/hud-classes.gc
+@@ -125,4 +125,5 @@
+ 
+ (defmethod draw ((this hud-health))
++  (unless (and *jakcraft-steve* (jakcraft-safe?))
+   (set-hud-piece-position!
+     (-> this sprites 3)
+@@ -241,5 +242,5 @@
+       )
+     )
+-  ((method-of-type hud draw) this)
++  ((method-of-type hud draw) this))
+   0
+   (none)
+diff --git a/goal_src/jak3/levels/city/common/guard-rifle.gc b/goal_src/jak3/levels/city/common/guard-rifle.gc
+index 416dae11..be7c20d7 100644
+--- a/goal_src/jak3/levels/city/common/guard-rifle.gc
++++ b/goal_src/jak3/levels/city/common/guard-rifle.gc
+@@ -87,7 +87,7 @@
+     )
+   :trans (behavior ()
+-    (go-active-if-necessary)
++    (unless (jakcraft-focused? self) (go-active-if-necessary))
+     (let ((gp-0 (the-as process-focusable (handle->process (-> self focus handle)))))
+-      (when gp-0
++      (when (and gp-0 (not (jakcraft-focused? self)))
+         (when (not (and gp-0 (not (logtest? (-> gp-0 focus-status) (focus-status disable dead ignore grabbed)))))
+           (set! (-> self miss-amount) (lerp-scale 0.0 16384.0 (-> self target-self-dist) 40960.0 122880.0))
+@@ -128,5 +128,5 @@
+       )
+     (label cfg-3)
+-    (when (crimson-guard-method-257 self)
++    (when (or (jakcraft-focused? self) (crimson-guard-method-257 self))
+       (set! v1-33 #t)
+       (goto cfg-10)
+@@ -205,4 +205,5 @@
+         )
+       )
++    (when (jakcraft-focused? self) (go-virtual gun-shoot))
+     (crimson-guard-method-268 self)
+     )
+@@ -307,4 +308,5 @@
+     )
+   :trans (behavior ()
++    (when (jakcraft-focused? self) (go-virtual gun-shoot))
+     (crimson-guard-method-252 self)
+     (let ((v1-4 (the-as process-focusable (handle->process (-> self focus handle)))))
+diff --git a/goal_src/jak3/levels/city/common/guard-states.gc b/goal_src/jak3/levels/city/common/guard-states.gc
+index 0ac5086a..91520799 100644
+--- a/goal_src/jak3/levels/city/common/guard-states.gc
++++ b/goal_src/jak3/levels/city/common/guard-states.gc
+@@ -243,4 +243,6 @@
+     )
+   :trans (behavior ()
++    (when (jakcraft-focused? self)
++      (go-virtual gun-shoot))
+     (let ((t9-0 (-> (method-of-type citizen active) trans)))
+       (if t9-0
+@@ -553,4 +555,5 @@
+     )
+   :trans (behavior ()
++    (when (jakcraft-focused? self) (go-virtual gun-shoot))
+     (crimson-guard-method-252 self)
+     )
+diff --git a/goal_src/jak3/levels/city/traffic/vehicle/vehicle.gc b/goal_src/jak3/levels/city/traffic/vehicle/vehicle.gc
+index d859f37f..4ab68589 100644
+--- a/goal_src/jak3/levels/city/traffic/vehicle/vehicle.gc
++++ b/goal_src/jak3/levels/city/traffic/vehicle/vehicle.gc
+@@ -668,4 +668,35 @@
+   )
+ 
++;; Waiting vehicles, rigid bodies and civilian traffic use different post hooks.
++(defun jakcraft-vehicle-damage! ((this vehicle))
++  (when (and *jakcraft-hide* (jakcraft-world-ready?)
++             (not (logtest? (-> this v-flags) (vehicle-flag dead player-driving ignore-damage)))
++             (> (-> this damage-factor) 0.0))
++    (let ((v (new-stack-vector0)))
++      (set! (-> v w) (/ (-> this hit-points) (-> this damage-factor)))
++      (when (and (nonzero? (pc-jakcraft-actor (-> this pid) 69 v v)) (> (-> v w) 0.0))
++        (-! (-> this hit-points) (* (-> v w) (-> this damage-factor)))
++        (when (<= (-> this hit-points) 0.0)
++          (logior! (-> this v-flags) (vehicle-flag dead))
++          (set! (-> this crash-level) 3)))))
++  (none))
++
++(defun jakcraft-traffic-wall! ((this vehicle))
++  (when (and *jakcraft-hide* (jakcraft-world-ready?)
++             (not (logtest? (-> this v-flags) (vehicle-flag dead player-driving)))
++             (-> this root) (nonzero? (-> this root)))
++    (let ((point (new-stack-vector0)))
++      (when (nonzero? (pc-jakcraft-actor (-> this pid) 70 (-> this root trans) point))
++        (vector-copy! (-> this root trans) point)
++        (vector-reset! (-> this root transv))
++        (vector-reset! (-> this target-acceleration))
++        (when (and (-> this rbody) (nonzero? (-> this rbody))
++                   (logtest? (-> this rbody flags) (rigid-body-flag enable-physics)))
++          (rigid-body-control-method-28 (-> this rbody) point (-> this root quat))
++          (reset-momentum! (-> this rbody))
++          (vector-reset! (-> this rbody lin-velocity)))
++        (update-transforms (-> this root)))))
++  (none))
++
+ (defmethod rbody-post ((this vehicle))
+   (local-vars (a0-14 int) (a0-16 int) (a0-19 int) (a0-21 int))
+@@ -688,4 +719,5 @@
+   (label cfg-2)
+   0
++  (jakcraft-vehicle-damage! this)
+   (set! (-> this camera-dist2) (vector-vector-distance-squared (-> this root trans) (camera-pos)))
+   (set! (-> this player-dist2) (vector-vector-distance-squared (-> this root trans) (target-pos 0)))
+@@ -770,4 +802,5 @@
+ (defmethod vehicle-method-118 ((this vehicle))
+   (local-vars (a0-25 int) (a0-27 int))
++  (jakcraft-vehicle-damage! this)
+   (set! (-> this camera-dist2) (vector-vector-distance-squared (-> this root trans) (camera-pos)))
+   (set! (-> this player-dist2) (vector-vector-distance-squared (-> this root trans) (target-pos 0)))
+diff --git a/goal_src/jak3/levels/factory/car/hvehicle.gc b/goal_src/jak3/levels/factory/car/hvehicle.gc
+index 0b28e8d6..e47a68be 100644
+--- a/goal_src/jak3/levels/factory/car/hvehicle.gc
++++ b/goal_src/jak3/levels/factory/car/hvehicle.gc
+@@ -773,4 +773,5 @@
+       ((logtest? (-> this rbody flags) (rigid-body-flag enable-physics))
+        (control-hook-ai this (the-as vehicle-controls a1-4))
++       (jakcraft-traffic-wall! this)
+        (vehicle-method-103 this)
+        (vehicle-method-117 this)
+@@ -803,4 +804,6 @@
+         0
+         (hvehicle-method-157 this)
++        ;; Resolve the sweep before copying the transform into joints and rider seats.
++        (jakcraft-traffic-wall! this)
+         (set! (-> this v-flags)
+               (the-as vehicle-flag (logclear (-> this v-flags) (vehicle-flag sounds particles joints)))
+@@ -1078,4 +1081,5 @@
+   :post (behavior ()
+     (vehicle-method-129 self)
++    (jakcraft-vehicle-damage! self)
+     (hvehicle-method-159 self)
+     )
+diff --git a/goal_src/jak3/levels/wascity/wlander-male.gc b/goal_src/jak3/levels/wascity/wlander-male.gc
+index 893b65f2..6d77d909 100644
+--- a/goal_src/jak3/levels/wascity/wlander-male.gc
++++ b/goal_src/jak3/levels/wascity/wlander-male.gc
+@@ -645,4 +645,11 @@
+         )
+       (cond
++        ((jakcraft-focused? self)
++         ;; A high or distant flying enemy must not be used as a nav-mesh destination.
++         (vector-copy! (-> self target-pos) (get-trans gp-0 3))
++         (when (or (time-elapsed? (-> self state-time) (seconds 2))
++                   (< (vector-vector-xz-distance-squared (-> self root trans) (-> self target-pos))
++                      (square 24576.0)))
++           (go-virtual gun-shoot)))
+         (gp-0
+           (los-control-method-9 (-> self los) gp-0 (get-trans gp-0 3) 819.2 4096.0)
+@@ -688,6 +695,15 @@
+     )
+   :post (behavior ()
+-    (when (the-as process-focusable (handle->process (-> self focus handle)))
+-      )
++    (when (jakcraft-focused? self)
++      (let ((delta (new-stack-vector0)) (state (-> self nav state)))
++        (vector-! delta (-> self target-pos) (-> self root trans))
++        (set! (-> delta y) 0.0)
++        (when (> (vector-length delta) 1.0)
++          (vector-normalize! delta 16384.0)
++          (vector+! (-> state target-pos) (-> self root trans) delta)
++          (set! (-> state target-pos w) 1.0)
++          (logclear! (-> state flags) (nav-state-flag directional-mode))
++          (logior! (-> state flags) (nav-state-flag target-poly-dirty))
++          (set! (-> self nav target-speed) (fmax 8192.0 (-> self speed-walk))))))
+     (nav-enemy-method-187 self)
+     )
+@@ -743,4 +759,5 @@
+   :event enemy-event-handler
+   :enter (behavior ()
++    (set-time! (-> self state-time))
+     (logior! (-> self enemy-flags) (enemy-flag lock-focus))
+     (let* ((v1-2 *game-info*)
+@@ -767,5 +784,5 @@
+                 (focus-test? gp-0 disable)
+                 (focus-test? gp-0 dead)
+-                (not (-> *setting-control* user-current citizen-fights))
++                (and (not (jakcraft-focused? self)) (not (-> *setting-control* user-current citizen-fights)))
+                 )
+         (clear-focused (-> self focus))
+@@ -774,5 +791,11 @@
+         (go-virtual active)
+         )
+-      (when gp-0
++      (when (jakcraft-focused? self)
++        (vector-copy! (-> self target-pos) (get-trans gp-0 3))
++        (when (and (time-elapsed? (-> self state-time) (seconds 3))
++                   (> (vector-vector-xz-distance-squared (-> self root trans) (-> self target-pos))
++                      (square 32768.0)))
++          (go-virtual hostile)))
++      (when (and gp-0 (not (jakcraft-focused? self)))
+         (los-control-method-9 (-> self los) gp-0 (get-trans gp-0 3) 819.2 4096.0)
+         (let* ((v1-24 (get-trans gp-0 0))
